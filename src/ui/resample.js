@@ -1,11 +1,11 @@
 // resample.js — RGBA8 resampling. Three kernels (nearest, bilinear, bicubic) over a generic
 // separable engine, plus a zero-cost pure-crop path for the 1:1 case.
 //
-// Why separable + strips: a single-tap bilinear/bicubic read point-samples, which aliases badly
+// Why separable + streamed: a single-tap bilinear/bicubic read point-samples, which aliases badly
 // when downscaling a 10k image into a 2k frame — the headline use case here. Instead we run a
 // horizontal pass then a vertical pass, each with a kernel whose footprint *widens* with the
-// downscale factor so it area-averages. To keep memory bounded for huge sources we process the
-// output in horizontal bands, materialising only the source rows each band touches.
+// downscale factor so it area-averages. Source rows are pushed in one at a time (see
+// createResampler), so a huge source never needs to be held in memory.
 
 export const KERNEL = {
   NEAREST: "nearest",
@@ -98,52 +98,56 @@ function buildContrib(dstLen, srcLen, srcStart, srcSize, kernel) {
 const clampIndex = (i, len) => (i < 0 ? 0 : i >= len ? len - 1 : i);
 
 /**
- * Resample a (possibly sub-pixel) region of an RGBA8 source into an RGBA8 destination.
+ * A push-based resampler: feed it source rows top to bottom with `push(y, rgbaRow)` and it writes
+ * output rows into `dst` as soon as every source row they depend on has arrived. Only rows
+ * `firstRow..lastRow` matter (others are ignored), and only a small ring of horizontally-resampled
+ * rows is kept — at most one output row's vertical footprint — so the source never has to be in
+ * memory as a whole. `done` turns true once the last output row is written.
  *
- * @param {Uint8Array|Uint8ClampedArray} src
+ * Two separable passes (horizontal on arrival, then vertical), each with a kernel whose footprint
+ * *widens* with the downscale factor so it area-averages instead of aliasing — the headline use
+ * case is a 10k+ image squeezed into a 2k frame.
+ *
  * @param {number} srcW,srcH
  * @param {Uint8ClampedArray} dst   length dstW*dstH*4
  * @param {number} dstW,dstH
  * @param {{x:number,y:number,w:number,h:number}} region  source region, px (floats allowed)
  * @param {string} kernelName
  */
-export function resample(src, srcW, srcH, dst, dstW, dstH, region, kernelName) {
-  if (kernelName === KERNEL.NEAREST) {
-    return resampleNearest(src, srcW, srcH, dst, dstW, dstH, region);
-  }
+export function createResampler(
+  srcW,
+  srcH,
+  dst,
+  dstW,
+  dstH,
+  region,
+  kernelName,
+) {
+  if (kernelName === KERNEL.NEAREST)
+    return createNearest(srcW, srcH, dst, dstW, dstH, region);
   const kernel = KERNELS[kernelName] || KERNELS[KERNEL.BICUBIC];
   const cx = buildContrib(dstW, srcW, region.x, region.w, kernel);
   const cy = buildContrib(dstH, srcH, region.y, region.h, kernel);
 
-  // Process output in horizontal bands to cap the intermediate buffer. For each band we only
-  // horizontally-resample the source rows that band's vertical taps reference.
-  const BAND = 64;
-  let band = new Float32Array(0);
-  let bandTop = -1;
-  let bandRows = 0;
+  // Clamped tap indices are non-decreasing within an output row and across rows, so each row's
+  // taps span [first..last] and both ends only ever move down.
+  const firstTap = (oy) => cy.indices[cy.offsets[oy]];
+  const lastTap = (oy) => cy.indices[cy.offsets[oy + 1] - 1];
+  let span = 1;
+  for (let oy = 0; oy < dstH; oy++)
+    span = Math.max(span, lastTap(oy) - firstTap(oy) + 1);
+  const rowLen = dstW * 4;
+  const ring = new Float32Array(span * rowLen);
+  let next = 0; // next output row to emit
 
-  for (let by = 0; by < dstH; by += BAND) {
-    const byEnd = Math.min(dstH, by + BAND);
-    // Source-row span needed by these output rows.
-    let rowMin = Infinity;
-    let rowMax = -Infinity;
-    for (let oy = by; oy < byEnd; oy++) {
-      const o = cy.offsets[oy];
-      const n = cy.offsets[oy + 1] - o;
-      if (cy.indices[o] < rowMin) rowMin = cy.indices[o];
-      if (cy.indices[o + n - 1] > rowMax) rowMax = cy.indices[o + n - 1];
-    }
-    const rows = rowMax - rowMin + 1;
-    if (rows > bandRows) {
-      band = new Float32Array(rows * dstW * 4);
-      bandRows = rows;
-    }
-    bandTop = rowMin;
-
-    // Horizontal pass: source rows [rowMin..rowMax] → band (dstW wide).
-    for (let r = 0; r < rows; r++) {
-      const srcRow = (rowMin + r) * srcW * 4;
-      const dstRow = r * dstW * 4;
+  const self = {
+    firstRow: firstTap(0),
+    lastRow: lastTap(dstH - 1),
+    done: dstH === 0,
+    push(y, row) {
+      if (self.done || y < self.firstRow || y > self.lastRow) return;
+      // Horizontal pass: this source row → ring slot (dstW wide).
+      const base = (y % span) * rowLen;
       for (let ox = 0; ox < dstW; ox++) {
         const o = cx.offsets[ox];
         const n = cx.offsets[ox + 1] - o;
@@ -153,73 +157,99 @@ export function resample(src, srcW, srcH, dst, dstW, dstH, region, kernelName) {
           a3 = 0;
         for (let k = 0; k < n; k++) {
           const w = cx.weights[o + k];
-          const si = srcRow + cx.indices[o + k] * 4;
-          a0 += w * src[si];
-          a1 += w * src[si + 1];
-          a2 += w * src[si + 2];
-          a3 += w * src[si + 3];
+          const si = cx.indices[o + k] * 4;
+          a0 += w * row[si];
+          a1 += w * row[si + 1];
+          a2 += w * row[si + 2];
+          a3 += w * row[si + 3];
         }
-        const di = dstRow + ox * 4;
-        band[di] = a0;
-        band[di + 1] = a1;
-        band[di + 2] = a2;
-        band[di + 3] = a3;
+        const di = base + ox * 4;
+        ring[di] = a0;
+        ring[di + 1] = a1;
+        ring[di + 2] = a2;
+        ring[di + 3] = a3;
       }
-    }
-
-    // Vertical pass: band → dst output rows [by..byEnd).
-    for (let oy = by; oy < byEnd; oy++) {
-      const o = cy.offsets[oy];
-      const n = cy.offsets[oy + 1] - o;
-      const dstRow = oy * dstW * 4;
-      for (let ox = 0; ox < dstW; ox++) {
-        let a0 = 0,
-          a1 = 0,
-          a2 = 0,
-          a3 = 0;
-        const col = ox * 4;
-        for (let k = 0; k < n; k++) {
-          const w = cy.weights[o + k];
-          const bi = (cy.indices[o + k] - bandTop) * dstW * 4 + col;
-          a0 += w * band[bi];
-          a1 += w * band[bi + 1];
-          a2 += w * band[bi + 2];
-          a3 += w * band[bi + 3];
+      // Vertical pass: every output row whose taps are now all in the ring.
+      while (next < dstH && lastTap(next) <= y) {
+        const oy = next++;
+        const o = cy.offsets[oy];
+        const n = cy.offsets[oy + 1] - o;
+        const dstRow = oy * rowLen;
+        for (let ox = 0; ox < dstW; ox++) {
+          let a0 = 0,
+            a1 = 0,
+            a2 = 0,
+            a3 = 0;
+          const col = ox * 4;
+          for (let k = 0; k < n; k++) {
+            const w = cy.weights[o + k];
+            const bi = (cy.indices[o + k] % span) * rowLen + col;
+            a0 += w * ring[bi];
+            a1 += w * ring[bi + 1];
+            a2 += w * ring[bi + 2];
+            a3 += w * ring[bi + 3];
+          }
+          const di = dstRow + col;
+          dst[di] = a0;
+          dst[di + 1] = a1;
+          dst[di + 2] = a2;
+          dst[di + 3] = a3;
         }
-        const di = dstRow + col;
-        dst[di] = a0;
-        dst[di + 1] = a1;
-        dst[di + 2] = a2;
-        dst[di + 3] = a3;
       }
-    }
-  }
-  return dst;
+      if (next >= dstH) self.done = true;
+    },
+  };
+  return self;
 }
 
-// Point-sampling nearest, single pass, with a u32 fast path (one 32-bit copy per pixel).
-function resampleNearest(src, srcW, srcH, dst, dstW, dstH, region) {
-  const s32 = new Uint32Array(
-    src.buffer,
-    src.byteOffset,
-    (src.byteLength / 4) | 0,
-  );
-  const d32 = new Uint32Array(
-    dst.buffer,
-    dst.byteOffset,
-    (dst.byteLength / 4) | 0,
-  );
+// Point-sampling nearest: each output row copies one source row's pixels as it arrives.
+function createNearest(srcW, srcH, dst, dstW, dstH, region) {
   const sx = region.w / dstW;
   const sy = region.h / dstH;
-  for (let oy = 0; oy < dstH; oy++) {
-    const syi = clampIndex(Math.floor(region.y + (oy + 0.5) * sy), srcH);
-    const srcRow = syi * srcW;
-    const dstRow = oy * dstW;
-    for (let ox = 0; ox < dstW; ox++) {
-      const sxi = clampIndex(Math.floor(region.x + (ox + 0.5) * sx), srcW);
-      d32[dstRow + ox] = s32[srcRow + sxi];
-    }
-  }
+  const rowOf = (oy) =>
+    clampIndex(Math.floor(region.y + (oy + 0.5) * sy), srcH);
+  const cols = new Int32Array(dstW);
+  for (let ox = 0; ox < dstW; ox++)
+    cols[ox] = clampIndex(Math.floor(region.x + (ox + 0.5) * sx), srcW) * 4;
+  let next = 0;
+  const self = {
+    firstRow: rowOf(0),
+    lastRow: rowOf(dstH - 1),
+    done: dstH === 0,
+    push(y, row) {
+      while (next < dstH && rowOf(next) === y) {
+        const d = next++ * dstW * 4;
+        for (let ox = 0; ox < dstW; ox++) {
+          const s = cols[ox];
+          const o = d + ox * 4;
+          dst[o] = row[s];
+          dst[o + 1] = row[s + 1];
+          dst[o + 2] = row[s + 2];
+          dst[o + 3] = row[s + 3];
+        }
+      }
+      if (next >= dstH) self.done = true;
+    },
+  };
+  return self;
+}
+
+/**
+ * Resample a (possibly sub-pixel) region of an in-memory RGBA8 source into an RGBA8 destination.
+ * Same maths as `createResampler`, fed from an array.
+ *
+ * @param {Uint8Array|Uint8ClampedArray} src
+ * @param {number} srcW,srcH
+ * @param {Uint8ClampedArray} dst   length dstW*dstH*4
+ * @param {number} dstW,dstH
+ * @param {{x:number,y:number,w:number,h:number}} region  source region, px (floats allowed)
+ * @param {string} kernelName
+ */
+export function resample(src, srcW, srcH, dst, dstW, dstH, region, kernelName) {
+  const r = createResampler(srcW, srcH, dst, dstW, dstH, region, kernelName);
+  const stride = srcW * 4;
+  for (let y = r.firstRow; y <= r.lastRow && !r.done; y++)
+    r.push(y, src.subarray(y * stride, (y + 1) * stride));
   return dst;
 }
 
