@@ -1,6 +1,6 @@
 // test.js — validates the pieces that run without a browser: crop geometry, the MIN (no-upscale)
-// rule, resampling, the pass-through fast path, and PNG/ICC encoding (round-tripped through the
-// platform's inflate). DOM-bound modules (decode.js, view.js, ui.js) are exercised manually in Figma.
+// rule, resampling, the pass-through fast path, PNG/ICC encoding (round-tripped through the
+// platform's inflate) and the streaming PNG decoder. DOM-bound modules (decode.js, view.js, ui.js) are exercised manually in Figma.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -17,11 +17,21 @@ import {
   MAX_DIM,
 } from "./src/ui/crop.js";
 import { resample, cropCopy, KERNEL } from "./src/ui/resample.js";
-import { produce, isPassThrough } from "./src/ui/produce.js";
+import { produce, createProducer, isPassThrough } from "./src/ui/produce.js";
 import { encodePNG, COLOR_SPACE } from "./src/ui/encode.js";
 import { detectColorSpace } from "./src/ui/colorspace.js";
-import { inflate } from "./src/ui/zlib.js";
-import { readChunks, ChunkType, decode_iCCP, readIHDR } from "png-tools";
+import { inflate, deflate } from "./src/ui/zlib.js";
+import {
+  readChunks,
+  ChunkType,
+  decode_iCCP,
+  readIHDR,
+  encode_IDAT_raw,
+  encode_IHDR,
+  writeChunks,
+  FilterMethod,
+} from "png-tools";
+import { parsePNG, forEachPNGRow } from "./src/ui/png-rows.js";
 import { displayP3Profile } from "./src/ui/icc.js";
 
 const sol = (crop, over = {}) =>
@@ -758,4 +768,269 @@ test("detectColorSpace: plain sRGB PNG → srgb, no ICC", async () => {
   const det = await detectColorSpace(png);
   assert.equal(det.space, "srgb");
   assert.equal(det.icc, null);
+});
+
+// ---- streaming PNG decoder ------------------------------------------------------------------
+
+// Assemble a PNG from already-filtered scanline bytes; `split` cuts the zlib stream into many
+// small IDAT chunks, as big encoders do.
+async function makePNG({
+  width,
+  height,
+  depth,
+  colorType,
+  raw,
+  palette,
+  trns,
+  split,
+}) {
+  const z = await deflate(raw);
+  const idat = [];
+  const step = split || z.length;
+  for (let i = 0; i < z.length; i += step)
+    idat.push({ type: ChunkType.IDAT, data: z.subarray(i, i + step) });
+  const tag = (n) =>
+    (n.charCodeAt(0) << 24) |
+    (n.charCodeAt(1) << 16) |
+    (n.charCodeAt(2) << 8) |
+    n.charCodeAt(3);
+  return writeChunks([
+    {
+      type: ChunkType.IHDR,
+      data: encode_IHDR({ width, height, depth, colorType }),
+    },
+    ...(palette ? [{ type: tag("PLTE"), data: palette }] : []),
+    ...(trns ? [{ type: tag("tRNS"), data: trns }] : []),
+    ...idat,
+    { type: ChunkType.IEND },
+  ]);
+}
+
+// Unfiltered scanlines (filter byte 0) from packed rows.
+function rawRows(rows) {
+  const out = new Uint8Array(rows.reduce((n, r) => n + r.length + 1, 0));
+  let o = 0;
+  for (const r of rows) {
+    out[o++] = 0;
+    out.set(r, o);
+    o += r.length;
+  }
+  return out;
+}
+
+async function decodeAll(bytes, lastRow = Infinity) {
+  const png = parsePNG(bytes);
+  const rows = [];
+  await forEachPNGRow(png, lastRow, (y, row) =>
+    rows.push([y, Array.from(row)]),
+  );
+  return { png, rows };
+}
+
+const randBytes = (n, seed = 1) => {
+  const b = new Uint8Array(n);
+  for (let i = 0; i < n; i++)
+    b[i] = (seed = (seed * 1103515245 + 12345) >>> 0) >>> 24;
+  return b;
+};
+
+test("png-rows: RGBA8 / RGB8 / GA8 decode exactly under every filter, across split IDATs", async () => {
+  const W = 37;
+  const H = 23;
+  for (const [colorType, ch] of [
+    [6, 4],
+    [2, 3],
+    [4, 2],
+  ]) {
+    const px = randBytes(W * H * ch, colorType);
+    for (const filter of Object.values(FilterMethod)) {
+      const raw = encode_IDAT_raw(px, {
+        width: W,
+        height: H,
+        depth: 8,
+        colorType,
+        filter,
+      });
+      const bytes = await makePNG({
+        width: W,
+        height: H,
+        depth: 8,
+        colorType,
+        raw,
+        split: 7,
+      });
+      const { rows } = await decodeAll(bytes);
+      assert.equal(rows.length, H);
+      for (const [y, row] of rows)
+        for (let x = 0; x < W; x++) {
+          const s = (y * W + x) * ch;
+          const want =
+            ch === 4
+              ? [px[s], px[s + 1], px[s + 2], px[s + 3]]
+              : ch === 3
+                ? [px[s], px[s + 1], px[s + 2], 255]
+                : [px[s], px[s], px[s], px[s + 1]];
+          assert.deepEqual(
+            row.slice(x * 4, x * 4 + 4),
+            want,
+            `ct${colorType} f${filter} @${x},${y}`,
+          );
+        }
+    }
+  }
+});
+
+test("png-rows: 16-bit RGBA rounds to 8 bits", async () => {
+  const W = 5;
+  const H = 3;
+  const px = new Uint16Array(W * H * 4);
+  for (let i = 0; i < px.length; i++) px[i] = (i * 4099) & 0xffff;
+  px[0] = 65535;
+  px[1] = 0;
+  px[2] = 32896; // 128 * 257 → exactly 128
+  const raw = encode_IDAT_raw(px, {
+    width: W,
+    height: H,
+    depth: 16,
+    colorType: 6,
+    filter: FilterMethod.Paeth,
+  });
+  const { rows } = await decodeAll(
+    await makePNG({ width: W, height: H, depth: 16, colorType: 6, raw }),
+  );
+  for (const [y, row] of rows)
+    for (let i = 0; i < W * 4; i++)
+      assert.equal(row[i], Math.round(px[y * W * 4 + i] / 257));
+});
+
+test("png-rows: low-bit gray, gray tRNS, palette + tRNS", async () => {
+  // 2-bit gray, 5 px wide: values 0,1,2,3,1 → 0,85,170,255,85; tRNS marks value 2 transparent.
+  let { rows } = await decodeAll(
+    await makePNG({
+      width: 5,
+      height: 1,
+      depth: 2,
+      colorType: 0,
+      raw: rawRows([[0b00011011, 0b01000000]]),
+      trns: new Uint8Array([0, 2]),
+    }),
+  );
+  assert.deepEqual(
+    rows[0][1],
+    [
+      0, 0, 0, 255, 85, 85, 85, 255, 170, 170, 170, 0, 255, 255, 255, 255, 85,
+      85, 85, 255,
+    ],
+  );
+
+  // 1-bit palette, 3 px: indices 1,0,1; entry 0 is half transparent, entry 1 beyond tRNS → opaque.
+  ({ rows } = await decodeAll(
+    await makePNG({
+      width: 3,
+      height: 2,
+      depth: 1,
+      colorType: 3,
+      raw: rawRows([[0b10100000], [0b01000000]]),
+      palette: new Uint8Array([10, 20, 30, 200, 210, 220]),
+      trns: new Uint8Array([128]),
+    }),
+  ));
+  assert.deepEqual(
+    rows[0][1],
+    [200, 210, 220, 255, 10, 20, 30, 128, 200, 210, 220, 255],
+  );
+  assert.deepEqual(
+    rows[1][1],
+    [10, 20, 30, 128, 200, 210, 220, 255, 10, 20, 30, 128],
+  );
+});
+
+test("png-rows: stops after lastRow; rejects truncated data", async () => {
+  const W = 8;
+  const H = 50;
+  const px = randBytes(W * H * 4, 7);
+  const raw = encode_IDAT_raw(px, {
+    width: W,
+    height: H,
+    depth: 8,
+    colorType: 6,
+    filter: FilterMethod.Up,
+  });
+  const bytes = await makePNG({
+    width: W,
+    height: H,
+    depth: 8,
+    colorType: 6,
+    raw,
+  });
+  const { rows } = await decodeAll(bytes, 9);
+  assert.deepEqual(
+    rows.map((r) => r[0]),
+    [...Array(10).keys()],
+  );
+
+  const short = await makePNG({
+    width: W,
+    height: H + 5,
+    depth: 8,
+    colorType: 6,
+    raw,
+  });
+  await assert.rejects(decodeAll(short), /ended at row 50/);
+});
+
+test("streamed crop (png-rows → createProducer) matches the in-memory produce()", async () => {
+  const W = 300;
+  const H = 520; // tall, like a print scan
+  const px = randBytes(W * H * 4, 3);
+  const raw = encode_IDAT_raw(px, {
+    width: W,
+    height: H,
+    depth: 8,
+    colorType: 6,
+    filter: FilterMethod.Paeth,
+  });
+  const png = parsePNG(
+    await makePNG({
+      width: W,
+      height: H,
+      depth: 8,
+      colorType: 6,
+      raw,
+      split: 997,
+    }),
+  );
+  const sols = [
+    {
+      place: {},
+      src: { x: 12.3, y: 40.7, w: 250.5, h: 400.25 },
+      out: { w: 61, h: 97 },
+    }, // downscale
+    {
+      place: {},
+      src: { x: 100.5, y: 300.25, w: 20, h: 30 },
+      out: { w: 80, h: 120 },
+    }, // upscale
+    { place: {}, src: { x: 17, y: 211, w: 64, h: 48 }, out: { w: 64, h: 48 } }, // 1:1 pass-through
+  ];
+  for (const sol of sols)
+    for (const kernel of Object.values(KERNEL)) {
+      const want = produce(px, W, H, sol, kernel);
+      const sink = createProducer(W, H, sol, kernel);
+      let seen = -1;
+      await forEachPNGRow(png, sink.lastRow, (y, row) => {
+        seen = y;
+        sink.push(y, row);
+      });
+      assert.ok(sink.done, "output filled");
+      assert.ok(
+        seen < H - 1 || sink.lastRow === H - 1,
+        "decoding stopped early",
+      );
+      assert.deepEqual(
+        sink.result.data,
+        want.data,
+        `${kernel} ${JSON.stringify(sol.src)}`,
+      );
+    }
 });

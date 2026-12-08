@@ -12,9 +12,9 @@ import {
 } from "./crop.js";
 import { KERNEL } from "./resample.js";
 import { COLOR_SPACE } from "./encode.js";
-import { decodePreview, decodeFull } from "./decode.js";
+import { decodePreview, forEachRow } from "./decode.js";
 import { detectColorSpace } from "./colorspace.js";
-import { produce, isPassThrough } from "./produce.js";
+import { createProducer, isPassThrough } from "./produce.js";
 import { encodePNG } from "./encode.js";
 import { CropView, ZOOM_MIN, ZOOM_MAX } from "./view.js";
 import { alignIcon, loupeIcon } from "./icons.js";
@@ -401,9 +401,19 @@ async function doCrop() {
   // otherwise it wouldn't show until the work was already done.
   await afterPaint();
   try {
-    // Read the full-resolution pixels now (not held during editing), crop/resample, then let them go.
-    const full = await decodeFull(state.blob, state.colorSpace);
-    const px = produce(full.rgba, full.width, full.height, sol, state.kernel);
+    // Stream the full-resolution rows through the crop/resample — the whole image is never held,
+    // and decoding stops at the last row the crop needs.
+    const sink = createProducer(
+      state.img.width,
+      state.img.height,
+      sol,
+      state.kernel,
+    );
+    await forEachRow(state.blob, state.colorSpace, sink.lastRow, (y, row) =>
+      sink.push(y, row),
+    );
+    if (!sink.done) throw new Error("Image ended before the crop was filled");
+    const px = sink.result;
     const png = await encodePNG(px.data, px.w, px.h, {
       colorSpace: state.colorSpace,
       icc: state.icc,
